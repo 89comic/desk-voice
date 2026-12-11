@@ -76,7 +76,9 @@ function col(t){ for(let i=1;i<STOPS.length;i++){ const [b,cb]=STOPS[i],[a,ca]=S
 let peer=null, peerOrigin="", readyT=0, stream=null, rec=null, ac=null, an=null, buf=null, idx=0, mt="", st="wait", acc=0, runAt=0, hist=new Array(NB).fill(0), lvlT=0, title="", chain=Promise.resolve();
 /* 2026-12-11 마이크 고르기·무음 경고. 첫 시험 녹음이 -74dB 무음이었다 — 다른 마이크가 골라졌거나 창이 마이크를 못 받은 것.
    소리는 AudioContext를 거쳐 녹음한다(마이크 → 분석기·녹음 칸). 그래서 녹음 중에도 마이크를 바꿀 수 있다(녹음은 끊기지 않고 소리 들어오는 곳만 바뀜). 고른 마이크는 이 창의 localStorage에 기억. */
-const MIC_KEY="deskrec.mic", QUIET_DB=-50, BACK_DB=-45, QUIET_MS=8000;
+/* 2026-12-11 무음 경고 기준을 늦춤 — 녹음 셋: 마이크 안 들어옴 -74dB, 말 없는 방 소음 평균 -53.6·최대 -45.4dB, 합성 정상 최대 -25dB 안팎.
+   방 소음(-54)과 꺼진 마이크(-74) 사이 -62dB, 회의 중 잠깐 조용한 때와 헷갈리지 않게 20초 내내 작을 때만 경고. 풀 때는 최근 1.5초에 -55dB 위 */
+const MIC_KEY="deskrec.mic", QUIET_DB=-62, BACK_DB=-55, QUIET_MS=20000;
 let srcNode=null, dest=null, dbHist=[], quiet=false, quietSent=false;
 const inClaudeApp=/\bClaude\/|Electron\//i.test(navigator.userAgent);   /* Claude 데스크톱 앱 안 창은 마이크 권한이 없어 무음이 된다(12/11 추정) */
 function micAudio(id){ const a={echoCancellation:true,noiseSuppression:true,autoGainControl:true}; if(id) a.deviceId={exact:id}; return {audio:a}; }
@@ -106,7 +108,7 @@ function quietCheck(dbv){
   dbHist.push([now,dbv]); while(dbHist.length&&now-dbHist[0][0]>QUIET_MS) dbHist.shift();
   const was=quiet; let pk=dbv;
   if(quiet){ const r=dbHist.filter(x=>now-x[0]<1500).map(x=>x[1]); pk=Math.max(...r); if(pk>BACK_DB) quiet=false; }   /* 풀 때는 최근 1.5초만 본다 — 소리가 돌아오면 바로 */
-  else{ if(ms()<QUIET_MS-500||!dbHist.length||now-dbHist[0][0]<QUIET_MS-800) return; pk=Math.max(...dbHist.map(x=>x[1])); if(pk<QUIET_DB) quiet=true; }   /* 켤 때는 8초 내내 작았을 때만 */
+  else{ if(ms()<QUIET_MS-500||!dbHist.length||now-dbHist[0][0]<QUIET_MS-800) return; pk=Math.max(...dbHist.map(x=>x[1])); if(pk<QUIET_DB) quiet=true; }   /* 켤 때는 20초 내내 작았을 때만 */
   if(was!==quiet){ show(); post({t:"rwarn", on:quiet, db:Math.round(pk)}); }
 }
 const bars=[];
@@ -121,7 +123,7 @@ function show(){
   $("pp").disabled=!(st==="rec"||st==="pause"); $("end").disabled=!(st==="rec"||st==="pause");
   $("st").textContent=st==="rec"?"녹음 중":st==="pause"?"멈춤":st==="end"?"끝냄":st==="err"?"녹음 못 함":"기다리는 중";
   c.classList.toggle("quiet", quiet&&st==="rec"); $("live").classList.toggle("warn", quiet&&st==="rec");
-  if(st==="rec") $("hint").textContent=quiet?"⚠ 소리가 거의 안 들어와요 — 오른쪽에서 다른 마이크를 골라 보세요":"이 창은 닫지 말고 옆에 두세요 — Desk 위 카드로도 멈추고 끝낼 수 있어요";
+  if(st==="rec") $("hint").textContent=quiet?"⚠ 20초 넘게 소리가 거의 안 들어와요 — 오른쪽에서 마이크를 확인해 보세요":"이 창은 닫지 말고 옆에 두세요 — 멈춤·끝내기는 이 창에서(Desk 위에는 작은 표시만)";
   if(st==="pause") $("hint").textContent="▶ 누르면 이어서 녹음해요";
 }
 function say(s, code){ st="err"; show(); $("hint").textContent=s; post({t:"rerr", error:s, code:code||""}); }
@@ -172,6 +174,10 @@ $("mic").onchange=e=>switchMic(e.target.value);
 try{ navigator.mediaDevices.addEventListener("devicechange", ()=>{ if(stream) listMics(); }); }catch(e){}
 window.addEventListener("beforeunload", e=>{ if(st==="rec"||st==="pause"){ e.preventDefault(); e.returnValue=""; } });
 window.addEventListener("pagehide", ()=>{ if(st==="rec"||st==="pause"){ try{ rec.requestData(); }catch(err){} post({t:"rclosed", ms:ms()}); } });
+/* 2026-12-11 창 자리 — Desk 창이 있는 화면의 가운데 위. Desk가 window.open에 left·top을 주지만 브라우저가 무시할 수 있어 열린 뒤 한 번 더, 창 크기가 바뀌어도 가운데로 */
+function center(){ try{ const s=screen, al=typeof s.availLeft==="number"?s.availLeft:0, at=typeof s.availTop==="number"?s.availTop:0, x=Math.round(al+(s.availWidth-outerWidth)/2), y=at+16; if(Math.abs(screenX-x)>8||Math.abs(screenY-y)>8) window.moveTo(x,y); }catch(e){} }
+let centerT=0; window.addEventListener("resize", ()=>{ clearTimeout(centerT); centerT=setTimeout(center, 250); });
+setTimeout(center, 120);
 show(); lvlT=setInterval(tick, 100);
 if(!window.opener){ st="err"; show(); $("nm").textContent="Desk에서 여세요"; $("hint").textContent="Desk 위 줄의 🎙 회의 녹음 버튼으로 열어야 녹음이 Desk로 넘어가요"; }
 else{
