@@ -39,6 +39,11 @@ body{display:flex;align-items:center;justify-content:center;font-family:-apple-s
 .rc4.paused .live b,.rc4.wait .live b{color:var(--sub)}
 .rc4.paused .live b::before,.rc4.wait .live b::before{background:transparent;border:2px solid var(--sub);width:6px;height:6px;box-shadow:none}
 .rc4 .live span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rc4 .live .hint{flex:1;min-width:0}
+.rc4 .live.warn .hint{color:#FFC9A8;font-weight:600}
+.rc4 .db{flex:none;font-size:12px;color:#8E8BB0;min-width:46px;text-align:right}
+.rc4 select{flex:none;max-width:210px;height:24px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:#1a1b36;color:var(--ink);font:inherit;font-size:12.5px;padding:0 4px}
+.rc4.quiet{border-color:rgba(255,160,90,.75);box-shadow:0 0 22px rgba(255,140,60,.30)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -52,7 +57,7 @@ body{display:flex;align-items:center;justify-content:center;font-family:-apple-s
     <div class="wave" id="wave"></div>
   </div>
   <span class="t0" id="t0">00:00</span>
-  <div class="live"><b id="st">기다리는 중</b><span id="hint">Desk와 연결하는 중이에요</span></div>
+  <div class="live" id="live"><b id="st">기다리는 중</b><span class="hint" id="hint">Desk와 연결하는 중이에요</span><span class="db" id="db" title="지금 들어오는 소리 크기(dB) — -50보다 작으면 거의 무음"></span><select id="mic" aria-label="마이크 고르기" title="마이크 고르기" hidden></select></div>
 </div>
 <script>
 "use strict";
@@ -69,6 +74,41 @@ const IC={pause:'<svg viewBox="0 0 16 16"><rect x="3.6" y="2.6" width="2.9" heig
 const STOPS=[[0,[108,92,231]],[.28,[143,107,255]],[.38,[199,125,255]],[.46,[255,255,255]],[.54,[255,255,255]],[.62,[150,176,255]],[.78,[91,141,255]],[1,[74,123,255]]];
 function col(t){ for(let i=1;i<STOPS.length;i++){ const [b,cb]=STOPS[i],[a,ca]=STOPS[i-1]; if(t<=b){ const k=(t-a)/(b-a||1); return "rgb("+ca.map((v,j)=>Math.round(v+(cb[j]-v)*k)).join(",")+")"; } } return "rgb(74,123,255)"; }
 let peer=null, peerOrigin="", readyT=0, stream=null, rec=null, ac=null, an=null, buf=null, idx=0, mt="", st="wait", acc=0, runAt=0, hist=new Array(NB).fill(0), lvlT=0, title="", chain=Promise.resolve();
+/* 2026-12-11 마이크 고르기·무음 경고. 첫 시험 녹음이 -74dB 무음이었다 — 다른 마이크가 골라졌거나 창이 마이크를 못 받은 것.
+   소리는 AudioContext를 거쳐 녹음한다(마이크 → 분석기·녹음 칸). 그래서 녹음 중에도 마이크를 바꿀 수 있다(녹음은 끊기지 않고 소리 들어오는 곳만 바뀜). 고른 마이크는 이 창의 localStorage에 기억. */
+const MIC_KEY="deskrec.mic", QUIET_DB=-50, BACK_DB=-45, QUIET_MS=8000;
+let srcNode=null, dest=null, dbHist=[], quiet=false, quietSent=false;
+const inClaudeApp=/\bClaude\/|Electron\//i.test(navigator.userAgent);   /* Claude 데스크톱 앱 안 창은 마이크 권한이 없어 무음이 된다(12/11 추정) */
+function micAudio(id){ const a={echoCancellation:true,noiseSuppression:true,autoGainControl:true}; if(id) a.deviceId={exact:id}; return {audio:a}; }
+async function openMic(id){
+  try{ return await navigator.mediaDevices.getUserMedia(micAudio(id)); }
+  catch(e){ if(id&&(e.name==="OverconstrainedError"||e.name==="NotFoundError"||e.name==="NotReadableError")){ try{ localStorage.removeItem(MIC_KEY); }catch(x){} return await navigator.mediaDevices.getUserMedia(micAudio("")); } throw e; }   /* 기억한 마이크가 빠졌으면 기본 마이크로 */
+}
+async function listMics(){
+  const sel=$("mic"); let ds=[];
+  try{ ds=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput"); }catch(e){}
+  const cur=stream&&stream.getAudioTracks()[0]?(stream.getAudioTracks()[0].getSettings().deviceId||""):"";
+  sel.innerHTML=ds.map((d,i)=>'<option value="'+d.deviceId.replace(/"/g,"")+'"'+(d.deviceId===cur?" selected":"")+'>'+(d.label||("마이크 "+(i+1))).replace(/[<&]/g,"")+'</option>').join("");
+  sel.hidden=!ds.length;
+  const t=stream&&stream.getAudioTracks()[0]; post({t:"rmic", name:t?String(t.label||"").slice(0,80):"", n:ds.length});
+}
+async function switchMic(id){
+  if(!ac||!dest) return;
+  let ns; try{ ns=await openMic(id); }catch(e){ $("hint").textContent="그 마이크를 열지 못했어요: "+((e&&e.name)||e); return; }
+  const n=ac.createMediaStreamSource(ns); n.connect(an); n.connect(dest);
+  try{ srcNode&&srcNode.disconnect(); }catch(e){} try{ stream&&stream.getTracks().forEach(x=>x.stop()); }catch(e){}
+  srcNode=n; stream=ns; dbHist=[]; quiet=false; show();
+  try{ localStorage.setItem(MIC_KEY, id||""); }catch(e){}
+  listMics();
+}
+function quietCheck(dbv){
+  const now=Date.now(); if(st!=="rec"){ dbHist=[]; return; }
+  dbHist.push([now,dbv]); while(dbHist.length&&now-dbHist[0][0]>QUIET_MS) dbHist.shift();
+  const was=quiet; let pk=dbv;
+  if(quiet){ const r=dbHist.filter(x=>now-x[0]<1500).map(x=>x[1]); pk=Math.max(...r); if(pk>BACK_DB) quiet=false; }   /* 풀 때는 최근 1.5초만 본다 — 소리가 돌아오면 바로 */
+  else{ if(ms()<QUIET_MS-500||!dbHist.length||now-dbHist[0][0]<QUIET_MS-800) return; pk=Math.max(...dbHist.map(x=>x[1])); if(pk<QUIET_DB) quiet=true; }   /* 켤 때는 8초 내내 작았을 때만 */
+  if(was!==quiet){ show(); post({t:"rwarn", on:quiet, db:Math.round(pk)}); }
+}
 const bars=[];
 (function(){ const w=$("wave"); for(let i=0;i<NB;i++){ const e=document.createElement("i"), t=i/(NB-1); e.style.background=col(t); e.style.color=col(t); e.style.opacity=Math.min(1,.25+Math.min(t/.14,(1-t)/.1)).toFixed(2); e.style.height="4%"; w.appendChild(e); bars.push(e); } })();
 function post(m, tr){ if(peer) try{ peer.postMessage(m, peerOrigin, tr||[]); }catch(e){} }
@@ -80,14 +120,16 @@ function show(){
   $("pp").innerHTML=st==="pause"?IC.play:IC.pause; $("pp").setAttribute("aria-label", st==="pause"?"이어서 녹음":"일시정지");
   $("pp").disabled=!(st==="rec"||st==="pause"); $("end").disabled=!(st==="rec"||st==="pause");
   $("st").textContent=st==="rec"?"녹음 중":st==="pause"?"멈춤":st==="end"?"끝냄":st==="err"?"녹음 못 함":"기다리는 중";
-  if(st==="rec") $("hint").textContent="이 창은 닫지 말고 옆에 두세요 — Desk 위 카드로도 멈추고 끝낼 수 있어요";
+  c.classList.toggle("quiet", quiet&&st==="rec"); $("live").classList.toggle("warn", quiet&&st==="rec");
+  if(st==="rec") $("hint").textContent=quiet?"⚠ 소리가 거의 안 들어와요 — 오른쪽에서 다른 마이크를 골라 보세요":"이 창은 닫지 말고 옆에 두세요 — Desk 위 카드로도 멈추고 끝낼 수 있어요";
   if(st==="pause") $("hint").textContent="▶ 누르면 이어서 녹음해요";
 }
-function say(s){ st="err"; show(); $("hint").textContent=s; post({t:"rerr", error:s}); }
+function say(s, code){ st="err"; show(); $("hint").textContent=s; post({t:"rerr", error:s, code:code||""}); }
 function tick(){
   $("t0").textContent=clock(ms());
   let v=0;
-  if(an&&st==="rec"){ an.getFloatTimeDomainData(buf); let s=0; for(let i=0;i<buf.length;i++) s+=buf[i]*buf[i]; v=Math.min(1, Math.sqrt(Math.sqrt(s/buf.length)*5)); }
+  if(an&&(st==="rec"||st==="pause")){ an.getFloatTimeDomainData(buf); let s=0; for(let i=0;i<buf.length;i++) s+=buf[i]*buf[i]; const rms=Math.sqrt(s/buf.length), dbv=20*Math.log10(rms+1e-9);
+    $("db").textContent=Math.max(-99,Math.round(dbv))+" dB"; quietCheck(dbv); if(st==="rec") v=Math.min(1, Math.sqrt(rms*5)); }
   hist.shift(); hist.push(st==="rec"?v:hist[hist.length-1]*.9);
   /* 막대: 가운데가 가장 최근 소리 — 양옆으로 퍼지게(시안 4 모양) */
   const half=NB/2, out=new Array(NB);
@@ -99,15 +141,20 @@ function tick(){
 async function start(t){
   if(rec) return;
   title=String(t||"").slice(0,60); $("nm").textContent=title||"회의 녹음";
-  try{ stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}); }
+  if(inClaudeApp){ say("Claude 앱 안 창이라 마이크를 못 써요 — Chrome의 JARVIS 앱(Desk)에서 🎙를 눌러 주세요", "claudeapp"); return; }
+  let saved=""; try{ saved=localStorage.getItem(MIC_KEY)||""; }catch(e){}
+  try{ stream=await openMic(saved); }
   catch(e){ say(e&&e.name==="NotAllowedError"?"마이크가 허용되지 않았어요 — 주소창의 자물쇠에서 마이크를 허용해 주세요":"마이크를 열지 못했어요: "+((e&&e.name)||e)); return; }
   mt=["audio/webm;codecs=opus","audio/webm","audio/ogg;codecs=opus","audio/mp4"].find(x=>window.MediaRecorder&&MediaRecorder.isTypeSupported(x))||"";
-  try{ rec=new MediaRecorder(stream, mt?{mimeType:mt, audioBitsPerSecond:BITS}:{audioBitsPerSecond:BITS}); }catch(e){ say("이 브라우저는 녹음을 못 해요 — Chrome에서 열어 주세요"); return; }
+  try{ ac=new AudioContext(); srcNode=ac.createMediaStreamSource(stream); an=ac.createAnalyser(); an.fftSize=1024; buf=new Float32Array(an.fftSize); dest=ac.createMediaStreamDestination(); srcNode.connect(an); srcNode.connect(dest); if(ac.state==="suspended") await ac.resume(); }
+  catch(e){ ac=null; dest=null; }   /* 안 되면 마이크를 바로 녹음(마이크 바꾸기·무음 경고 없이) */
+  const recStream=dest?dest.stream:stream;
+  try{ rec=new MediaRecorder(recStream, mt?{mimeType:mt, audioBitsPerSecond:BITS}:{audioBitsPerSecond:BITS}); }catch(e){ say("이 브라우저는 녹음을 못 해요 — Chrome에서 열어 주세요"); return; }
   mt=rec.mimeType||mt||"audio/webm";
   rec.ondataavailable=e=>{ if(!e.data||!e.data.size) return; const d=e.data; chain=chain.then(()=>d.arrayBuffer()).then(b=>{ post({t:"chunk", i:idx++, mt, buf:b}, [b]); }).catch(()=>{}); };   /* 순서대로 넘긴다(조각 번호 = 이어 붙일 순서) */
-  rec.onstop=()=>{ chain.then(()=>{ post({t:"rend", n:idx, ms:acc, mt}); stream.getTracks().forEach(x=>x.stop()); setTimeout(()=>window.close(), 1500); }); };
-  try{ ac=new AudioContext(); const src=ac.createMediaStreamSource(stream); an=ac.createAnalyser(); an.fftSize=1024; buf=new Float32Array(an.fftSize); src.connect(an); }catch(e){}
+  rec.onstop=()=>{ chain.then(()=>{ post({t:"rend", n:idx, ms:acc, mt}); try{ stream.getTracks().forEach(x=>x.stop()); }catch(e){} try{ ac&&ac.close(); }catch(e){} setTimeout(()=>window.close(), 1500); }); };
   rec.start(SLICE); st="rec"; runAt=Date.now(); show(); post({t:"rstate", s:"rec", ms:0, mt});
+  listMics();
 }
 function pause(){ if(st!=="rec"||!rec) return; try{ rec.pause(); }catch(e){} acc+=Date.now()-runAt; st="pause"; show(); post({t:"rstate", s:"pause", ms:acc}); }
 function resume(){ if(st!=="pause"||!rec) return; try{ rec.resume(); }catch(e){} runAt=Date.now(); st="rec"; show(); post({t:"rstate", s:"rec", ms:acc}); }
@@ -121,6 +168,8 @@ window.addEventListener("message", async e=>{
 });
 $("pp").onclick=()=>{ if(st==="rec") pause(); else if(st==="pause") resume(); };
 $("end").onclick=stop;
+$("mic").onchange=e=>switchMic(e.target.value);
+try{ navigator.mediaDevices.addEventListener("devicechange", ()=>{ if(stream) listMics(); }); }catch(e){}
 window.addEventListener("beforeunload", e=>{ if(st==="rec"||st==="pause"){ e.preventDefault(); e.returnValue=""; } });
 window.addEventListener("pagehide", ()=>{ if(st==="rec"||st==="pause"){ try{ rec.requestData(); }catch(err){} post({t:"rclosed", ms:ms()}); } });
 show(); lvlT=setInterval(tick, 100);
